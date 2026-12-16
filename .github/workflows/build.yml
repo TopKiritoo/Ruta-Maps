@@ -1,17 +1,164 @@
-name: Build APK
-on: workflow_dispatch
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: this workflow only reads the repo and uploads artifacts.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - run: unzip -q ruta-english.zip
-      - uses: actions/setup-java@v4
+      # Actions pinned by commit SHA (tag in comment) so a moved tag
+      # cannot silently change what runs with secrets in the job.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      # The project was uploaded as a zip. Unzip it, find the folder that
+      # holds gradlew, and copy its contents (including dotfiles) to the
+      # repo root so every step below works as if the files were committed.
+      - name: Unzip project
+        run: |
+          ZIP=$(ls *.zip | head -1)
+          echo "Using $ZIP"
+          mkdir -p /tmp/unzipped
+          unzip -q -o "$ZIP" -d /tmp/unzipped
+          SRC=$(dirname "$(find /tmp/unzipped -name gradlew | head -1)")
+          echo "Project root: $SRC"
+          cp -a "$SRC"/. "$GITHUB_WORKSPACE"/
+          ls -la
+
+      # Fails on a missing translation, an empty value or a placeholder
+      # mismatch before Gradle starts. Keeps Weblate and hand edits safe.
+      - name: Check string resources
+        run: python3 scripts/check-strings.py
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
-          java-version: 21
           distribution: temurin
-      - run: cd ruta-main && chmod +x gradlew && ./gradlew assembleDebug --stacktrace
-      - uses: actions/upload-artifact@v4
+          java-version: "21"
+
+      # Cache Gradle resolution: the plugin portal occasionally fails to
+      # resolve plugin markers transiently, and a warm cache also speeds
+      # most runs up. Keyed on build scripts and version catalog.
+      - name: Cache Gradle
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          name: app
-          path: ruta-main/app/build/outputs/apk/debug/*.apk 
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.toml', '**/*.kts') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      # Manual SDK install: setup-android@v3 tries the removed legacy
+      # "tools" package against cmdline-tools 16 and fails (CI attempt 1).
+      # Checksum pinned from the official repository2-1.xml entry for
+      # cmdline-tools;24.0 (linux archive, 2026-12-14).
+      - name: Download Android cmdline tools
+        run: |
+          mkdir -p "$HOME/android-sdk/cmdline-tools/latest"
+          curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip
+          echo "004febf4fc1c08a429c3a8bb9811ce5b48c69652  /tmp/cmdline-tools.zip" | sha1sum -c -
+          unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-extract
+          mv /tmp/cmdline-extract/cmdline-tools/* "$HOME/android-sdk/cmdline-tools/latest/"
+          echo "$HOME/android-sdk/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "ANDROID_HOME=$HOME/android-sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$HOME/android-sdk" >> "$GITHUB_ENV"
+
+      - name: Install SDK 37 packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-37.1" "build-tools;37.0.0" "platform-tools" "ndk;28.2.13676358"
+
+      # The Gradle wrapper is committed to the repo (gradlew +
+      # gradle/wrapper/*). Its distributionSha256 in
+      # gradle-wrapper.properties is the official Gradle 9.9.4
+      # bin zip SHA-256, so the wrapper itself verifies the download.
+      # No more generating the wrapper in CI.
+      - name: Write local.properties
+        run: echo "sdk.dir=${ANDROID_HOME:-$ANDROID_SDK_ROOT}" > local.properties
+
+      # The signing secret lives only in this step and the decode step.
+      # It is never in job env, so no other step (checkout scripts,
+      # plugins, PR code) runs with it in scope. The check step prints
+      # only present/absent, never the value.
+      - name: Check signing secret present
+        id: signing
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_B64" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Release signing is for pushes to main only. Pull request builds
+      # (same-repo branches included) never decode the keystore, so PR
+      # code cannot reach the long-term signing identity.
+      - name: Decode release keystore
+        if: github.event_name == 'push' && steps.signing.outputs.present == 'true'
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          echo "$RELEASE_KEYSTORE_B64" | base64 -d > "$GITHUB_WORKSPACE/ruta-release.p12"
+          {
+            echo "storeFile=$GITHUB_WORKSPACE/ruta-release.p12"
+            echo "storePassword=$RELEASE_STORE_PASSWORD"
+            echo "keyAlias=$RELEASE_KEY_ALIAS"
+            echo "keyPassword=$RELEASE_KEY_PASSWORD"
+          } > keystore.properties
+
+      - name: Build debug and run unit tests
+        run: ./gradlew :app:assembleDebug :app:testDebugUnitTest --stacktrace
+
+      # Release builds only when the keystore was decoded. Without this
+      # gate, CI could go green with an unsigned APK that looks
+      # shippable. Skipped (not failed) on PRs and secret-less runs.
+      - name: Build signed release
+        if: github.event_name == 'push' && steps.signing.outputs.present == 'true'
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Verify release signature
+        if: github.event_name == 'push' && steps.signing.outputs.present == 'true'
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | head -1)
+          "$APKSIGNER" verify --print-certs app/build/outputs/apk/release/app-release.apk | sed 's/^Signer.*DN: /Signer DN: /' | head -5
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: ruta-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+
+      - name: Upload release APK
+        if: github.event_name == 'push' && steps.signing.outputs.present == 'true'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: ruta-release-apk
+          path: app/build/outputs/apk/release/*.apk
+
+      - name: Upload R8 mapping
+        if: github.event_name == 'push' && steps.signing.outputs.present == 'true'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: ruta-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+
+      # Lint last so APK/mapping artifacts exist even if lint findings remain.
+      - name: Lint
+        run: ./gradlew :app:lintDebug --stacktrace 
